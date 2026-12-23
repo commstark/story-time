@@ -223,11 +223,16 @@ Do NOT change, add or remove any of the story's words. Return JSON: { "text": ".
 
 async function openai(env: Env, messages: { role: string, content: string }[]) {
   if (!env.openaiKey) throw httpError(503, 'OPENAI_API_KEY not set in Vercel')
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
+  const send = (model: Record<string, string>) => fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${env.openaiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'gpt-4o', messages, temperature: 0.3, response_format: { type: 'json_object' } }),
+    body: JSON.stringify({ ...model, messages, temperature: 0.3, response_format: { type: 'json_object' } }),
   })
+  let response = await send({ model: 'gpt-4o' })
+  // gpt-4o is retired on 2027-01-14; use its replacement once it is rejected
+  if ([400, 403, 404, 410].includes(response.status)) {
+    response = await send({ model: 'gpt-6-luna', reasoning_effort: 'none' })
+  }
   if (!response.ok) throw httpError(502, `OpenAI returned ${response.status}`)
   const data = await response.json()
   return JSON.parse(data.choices?.[0]?.message?.content || '{}')

@@ -59,6 +59,9 @@ export function RecordingScreen({ onComplete, onCancel }: RecordingScreenProps) 
     }
   }, [])
 
+  const buildAudio = () =>
+    new Blob(chunksRef.current, { type: mediaRecorderRef.current?.mimeType || 'audio/webm' })
+
   const startRecording = async () => {
     isCancellingRef.current = false
     isUserStoppingRef.current = false
@@ -74,9 +77,8 @@ export function RecordingScreen({ onComplete, onCancel }: RecordingScreenProps) 
         }
       })
 
-      const mediaRecorder = new MediaRecorder(stream, {
-        mimeType: 'audio/webm;codecs=opus'
-      })
+      const mimeType = ['audio/webm;codecs=opus', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t))
+      const mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
 
       mediaRecorderRef.current = mediaRecorder
 
@@ -99,8 +101,7 @@ export function RecordingScreen({ onComplete, onCancel }: RecordingScreenProps) 
           return
         }
 
-        const audioBlob = new Blob(chunksRef.current, { type: 'audio/webm' })
-        onComplete(audioBlob)
+        onComplete(buildAudio())
       }
 
       mediaRecorder.start(1000)
@@ -232,14 +233,19 @@ export function RecordingScreen({ onComplete, onCancel }: RecordingScreenProps) 
           </div>
         ) : interrupted ? (
           <div className="recording-interrupted">
-            <p>Recording interrupted — tap to restart</p>
+            <p>Recording was interrupted at {formatDuration(duration)}</p>
+            {duration > 0 && (
+              <button className="btn btn-reveal" onClick={() => onComplete(buildAudio())}>
+                Save what was recorded
+              </button>
+            )}
             <button
               className="btn-record-main"
               onClick={() => { setInterrupted(false); setDuration(0) }}
             >
               <Mic size={48} />
             </button>
-            <p className="recording-hint">Your story was not saved</p>
+            <p className="recording-hint">Or tap the mic to start over</p>
           </div>
         ) : !isRecording ? (
           <>

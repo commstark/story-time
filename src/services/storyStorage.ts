@@ -9,8 +9,10 @@ const AUTHORS_KEY = 'storyTimeAuthors'
 
 async function getUserId(): Promise<string | null> {
   if (!supabase) return null
-  const { data: { user } } = await supabase.auth.getUser()
-  return user?.id ?? null
+  // getSession reads the stored session; getUser would make a network call every time.
+  // Row-level security still checks the token on every query.
+  const { data: { session } } = await supabase.auth.getSession()
+  return session?.user.id ?? null
 }
 
 function storyToRow(story: Story, userId: string) {
@@ -84,7 +86,11 @@ export async function getAllStories(): Promise<Story[]> {
       .select('*')
       .order('created_at', { ascending: false })
     if (!error && data) {
-      return data.map(rowToStory)
+      // Include stories whose cloud save failed, so they never go missing from the library
+      const cloud = data.map(rowToStory)
+      const cloudIds = new Set(cloud.map(s => s.id))
+      const localOnly = getLocalLibrary().filter(s => !cloudIds.has(s.id))
+      return [...cloud, ...localOnly].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
     }
     console.error('Failed to load stories from Supabase:', error)
   }

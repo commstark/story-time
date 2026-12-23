@@ -15,6 +15,14 @@ export function useAuth(): AuthState {
   const [session, setSession] = useState<Session | null>(null)
   const [loading, setLoading] = useState(true)
 
+  // Supabase re-announces the session every time the tab regains focus. Keep the same
+  // user object unless the person actually changed, so the app doesn't reload itself.
+  const applySession = (next: Session | null) => {
+    setSession(next)
+    setUser(prev => (prev && prev.id === next?.user?.id ? prev : next?.user ?? null))
+    setLoading(false)
+  }
+
   useEffect(() => {
     if (!supabase) {
       setLoading(false)
@@ -22,17 +30,16 @@ export function useAuth(): AuthState {
     }
 
     // Get initial session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session)
-      setUser(session?.user ?? null)
-      setLoading(false)
-    })
+    supabase.auth.getSession()
+      .then(({ data: { session } }) => applySession(session))
+      .catch(err => {
+        console.error('Failed to read session:', err)
+        setLoading(false)
+      })
 
     // Listen for auth changes
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session)
-      setUser(session?.user ?? null)
-      setLoading(false)
+      applySession(session)
     })
 
     return () => subscription.unsubscribe()

@@ -11,6 +11,7 @@ import { VoicesScreen } from './screens/VoicesScreen'
 import { AuthProvider, useAuthContext } from './contexts/AuthContext'
 import { supabase } from './lib/supabase'
 import * as storage from './services/storyStorage'
+import { deleteRecording, getFirstRecording, getRecording, saveRecording } from './services/recordingStore'
 import type { Author, Story } from './types'
 import './App.css'
 
@@ -47,28 +48,31 @@ function AppContent() {
     }
   }, [])
 
+  // Find a story that was recorded but never finished
+  const refreshIncomplete = useCallback(async () => {
+    const progress = await storage.getFirstIncompleteProgress()
+    if (progress?.data.transcript && progress.data.status !== 'ready') {
+      const recording = await getRecording(progress.storyId)
+      setIncompleteStory({ ...progress.data, audioBlob: recording?.audioBlob } as Story)
+      return
+    }
+    // Nothing transcribed yet: fall back to audio still waiting on this device
+    setIncompleteStory(await getFirstRecording())
+  }, [])
+
   // Load stories and authors when auth state resolves
   const loadData = useCallback(async () => {
     setDataLoading(true)
     try {
-      const stories = await storage.getAllStories()
+      const [stories, pending, loadedAuthors] = await Promise.all([
+        storage.getAllStories(),
+        storage.getPendingStory(),
+        storage.getAuthors(),
+        refreshIncomplete(),
+      ])
       setLibrary(stories)
-
-      const pending = await storage.getPendingStory()
       if (pending) setPendingStory(pending)
 
-      const progress = await storage.getFirstIncompleteProgress()
-      if (progress) {
-        const incomplete = progress.data as Partial<Story>
-        if (incomplete.status !== 'ready' && incomplete.transcript) {
-          setIncompleteStory(incomplete as Story)
-        } else if (incomplete.status !== 'ready') {
-          await storage.clearProgress(progress.storyId)
-        }
-      }
-
-      // Load authors
-      const loadedAuthors = await storage.getAuthors()
       setAuthors(loadedAuthors)
       setSelectedAuthorId(prev => {
         if (loadedAuthors.length === 0) return null
@@ -81,13 +85,16 @@ function AppContent() {
       console.error('Failed to load data:', err)
     }
     setDataLoading(false)
-  }, [])
+  }, [refreshIncomplete])
 
+  // Depend on the user's id, not the object: reloading shows the loading screen,
+  // which would unmount a recording in progress.
+  const userId = user?.id
   useEffect(() => {
     if (!authLoading) {
       loadData()
     }
-  }, [authLoading, user, loadData])
+  }, [authLoading, userId, loadData])
 
   // Auto-migration: detect localStorage stories after first cloud login
   useEffect(() => {
@@ -156,16 +163,25 @@ function AppContent() {
     setScreen('record')
   }
 
-  const handleRecordingComplete = (audioBlob: Blob) => {
-    setCurrentStory({
+  const handleRecordingComplete = async (audioBlob: Blob) => {
+    const story: Story = {
       id: Date.now().toString(),
       audioBlob,
       author: pendingAuthorRef.current ?? undefined,
       status: 'transcribing',
       revealed: false,
       createdAt: new Date().toISOString()
-    })
+    }
     pendingAuthorRef.current = null
+
+    // Keep the audio on this device until the story is safely saved
+    try {
+      await saveRecording(story)
+    } catch (err) {
+      console.error('Could not keep a backup of the recording:', err)
+    }
+
+    setCurrentStory(story)
     setScreen('processing')
   }
 
@@ -176,15 +192,19 @@ function AppContent() {
     }
   }
 
+  // Keep everything: the story shows up as "Resume Incomplete Story"
   const handleProcessingError = async () => {
-    setIncompleteStory(null)
     setCurrentStory(null)
-
-    const progressKeys = await storage.getAllProgressKeys()
-    for (const key of progressKeys) {
-      await storage.clearProgress(key)
-    }
+    await refreshIncomplete()
     setScreen('home')
+  }
+
+  const handleDiscardRecording = async () => {
+    if (currentStory) {
+      await storage.clearProgress(currentStory.id)
+      await deleteRecording(currentStory.id)
+    }
+    await handleProcessingError()
   }
 
   const handleProcessingComplete = async (story: Story) => {
@@ -195,8 +215,9 @@ function AppContent() {
     setPendingStory(storyToSave)
 
     try {
-      await storage.savePendingStory(storyToSave)
       await storage.saveStory(storyToSave)
+      await deleteRecording(story.id)
+      await storage.savePendingStory(storyToSave)
 
       const newLibrary = [storyToSave, ...library.filter(s => s.id !== story.id)]
       setLibrary(newLibrary)
@@ -205,6 +226,7 @@ function AppContent() {
       console.error('Failed to save story:', err)
       alert('Warning: Story may not have been saved properly.')
     }
+    await refreshIncomplete()
 
     setScreen('home')
   }
@@ -372,6 +394,7 @@ function AppContent() {
           story={currentStory}
           onComplete={handleProcessingComplete}
           onError={handleProcessingError}
+          onDiscard={handleDiscardRecording}
         />
       )}
       {screen === 'reveal' && currentStory && (

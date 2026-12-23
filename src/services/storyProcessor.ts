@@ -66,10 +66,11 @@ export async function processStory(
 
       await saveProgressData(storyId, { ...story, rawTranscript, status: 'transcribing' })
 
-      const lowerTranscript = rawTranscript.toLowerCase()
-      if (!lowerTranscript.includes(START_PHRASE)) {
-        throw new Error('Story must start with "Once upon a time..."')
+      if (!rawTranscript.trim()) {
+        throw new Error("We couldn't hear any words in this recording")
       }
+
+      // Without "Once upon a time" the whole recording is kept
 
       storyContent = extractStoryContent(rawTranscript)
       await saveProgressData(storyId, { ...story, rawTranscript, transcript: storyContent, status: 'transcribing' })
@@ -148,15 +149,50 @@ export async function processStory(
   }
 }
 
-async function transcribeAudio(openai: OpenAI, audioBlob: Blob): Promise<string> {
-  const file = new File([audioBlob], 'story.webm', { type: 'audio/webm' })
+// OpenAI retires gpt-4o on 2027-01-14 and whisper-1 on 2027-02-26. When a model is
+// rejected, use its replacement so the app keeps working through the switch.
+async function withFallback<T>(current: () => Promise<T>, replacement: () => Promise<T>): Promise<T> {
+  try {
+    return await current()
+  } catch (err) {
+    if (err instanceof OpenAI.APIError && [400, 403, 404, 410].includes(err.status ?? 0)) {
+      console.warn('Model unavailable, using its replacement:', err.message)
+      return replacement()
+    }
+    throw err
+  }
+}
 
-  const transcription = await openai.audio.transcriptions.create({
-    file,
-    model: 'whisper-1',
-    language: 'en',
-    response_format: 'text'
-  })
+function createJsonChat(
+  openai: OpenAI,
+  request: { messages: OpenAI.Chat.ChatCompletionMessageParam[]; temperature: number }
+) {
+  const body = { ...request, response_format: { type: 'json_object' as const } }
+  return withFallback(
+    () => openai.chat.completions.create({ ...body, model: 'gpt-4o' }),
+    // gpt-6-luna only accepts a custom temperature with reasoning off
+    () => openai.chat.completions.create({ ...body, model: 'gpt-6-luna', reasoning_effort: 'none' })
+  )
+}
+
+async function transcribeAudio(openai: OpenAI, audioBlob: Blob): Promise<string> {
+  // Whisper uses the file extension to pick a decoder (iPhones may record mp4)
+  const type = audioBlob.type || 'audio/webm'
+  const file = new File([audioBlob], type.includes('mp4') ? 'story.mp4' : 'story.webm', { type })
+
+  const transcription = await withFallback(
+    () => openai.audio.transcriptions.create({
+      file,
+      model: 'whisper-1',
+      language: 'en',
+      response_format: 'text'
+    }),
+    () => openai.audio.transcriptions.create({
+      file,
+      model: 'gpt-transcribe',
+      response_format: 'text'
+    })
+  )
 
   return transcription as unknown as string
 }
@@ -180,8 +216,7 @@ function extractStoryContent(transcript: string): string {
 }
 
 async function cleanTranscript(openai: OpenAI, transcript: string): Promise<{ title: string, cleanedTranscript: string }> {
-  const response = await openai.chat.completions.create({
-    model: 'gpt-4o',
+  const response = await createJsonChat(openai, {
     messages: [
       {
         role: 'system',
@@ -218,8 +253,7 @@ Return JSON:
         content: transcript
       }
     ],
-    temperature: 0.2,
-    response_format: { type: 'json_object' }
+    temperature: 0.2
   })
 
   const content = response.choices[0].message.content
@@ -229,8 +263,7 @@ Return JSON:
 }
 
 async function extractMoments(openai: OpenAI, transcript: string): Promise<StoryMoment[]> {
-  const response = await openai.chat.completions.create({
-    model: 'gpt-4o',
+  const response = await createJsonChat(openai, {
     messages: [
       {
         role: 'system',
@@ -279,8 +312,7 @@ Return a JSON object with a "moments" array containing exactly 3 objects:
         content: transcript
       }
     ],
-    temperature: 0.5,
-    response_format: { type: 'json_object' }
+    temperature: 0.5
   })
 
   const content = response.choices[0].message.content
