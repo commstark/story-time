@@ -1,8 +1,6 @@
 import type { Story, StoryMoment, StoryPanel } from '../types'
 import * as storage from './storyStorage'
-import OpenAI from 'openai'
-
-const OPENAI_API_KEY = import.meta.env.VITE_OPENAI_API_KEY
+import { cleanTranscript, requestMoments, transcribeAudio } from './storyAi'
 
 // Trigger phrases
 const START_PHRASE = 'once upon a time'
@@ -34,15 +32,6 @@ export async function processStory(
   story: Story,
   onStatus: StatusCallback
 ): Promise<Story> {
-  if (!OPENAI_API_KEY) {
-    throw new Error('OpenAI API key not configured')
-  }
-
-  const openai = new OpenAI({
-    apiKey: OPENAI_API_KEY,
-    dangerouslyAllowBrowser: true
-  })
-
   const storyId = story.id
 
   console.log('Progress will be saved at each step. If something fails, your work is preserved!')
@@ -62,7 +51,7 @@ export async function processStory(
       }
 
       onStatus('transcribing')
-      rawTranscript = await transcribeAudio(openai, story.audioBlob)
+      rawTranscript = await transcribeAudio(story.audioBlob)
 
       await saveProgressData(storyId, { ...story, rawTranscript, status: 'transcribing' })
 
@@ -87,7 +76,7 @@ export async function processStory(
       onStatus('cleaning')
     } else {
       onStatus('cleaning')
-      const cleanResult = await cleanTranscript(openai, storyContent)
+      const cleanResult = await cleanTranscript(storyContent)
       title = cleanResult.title
       cleanedTranscript = cleanResult.cleanedTranscript
 
@@ -110,7 +99,7 @@ export async function processStory(
       onStatus('extracting')
     } else {
       onStatus('extracting')
-      moments = await extractMoments(openai, cleanedTranscript)
+      moments = await extractMoments(cleanedTranscript)
 
       await saveProgressData(storyId, {
         ...story,
@@ -149,54 +138,6 @@ export async function processStory(
   }
 }
 
-// OpenAI retires gpt-4o on 2027-01-14 and whisper-1 on 2027-02-26. When a model is
-// rejected, use its replacement so the app keeps working through the switch.
-async function withFallback<T>(current: () => Promise<T>, replacement: () => Promise<T>): Promise<T> {
-  try {
-    return await current()
-  } catch (err) {
-    if (err instanceof OpenAI.APIError && [400, 403, 404, 410].includes(err.status ?? 0)) {
-      console.warn('Model unavailable, using its replacement:', err.message)
-      return replacement()
-    }
-    throw err
-  }
-}
-
-function createJsonChat(
-  openai: OpenAI,
-  request: { messages: OpenAI.Chat.ChatCompletionMessageParam[]; temperature: number }
-) {
-  const body = { ...request, response_format: { type: 'json_object' as const } }
-  return withFallback(
-    () => openai.chat.completions.create({ ...body, model: 'gpt-4o' }),
-    // gpt-6-luna only accepts a custom temperature with reasoning off
-    () => openai.chat.completions.create({ ...body, model: 'gpt-6-luna', reasoning_effort: 'none' })
-  )
-}
-
-async function transcribeAudio(openai: OpenAI, audioBlob: Blob): Promise<string> {
-  // Whisper uses the file extension to pick a decoder (iPhones may record mp4)
-  const type = audioBlob.type || 'audio/webm'
-  const file = new File([audioBlob], type.includes('mp4') ? 'story.mp4' : 'story.webm', { type })
-
-  const transcription = await withFallback(
-    () => openai.audio.transcriptions.create({
-      file,
-      model: 'whisper-1',
-      language: 'en',
-      response_format: 'text'
-    }),
-    () => openai.audio.transcriptions.create({
-      file,
-      model: 'gpt-transcribe',
-      response_format: 'text'
-    })
-  )
-
-  return transcription as unknown as string
-}
-
 function extractStoryContent(transcript: string): string {
   const lower = transcript.toLowerCase()
 
@@ -215,110 +156,8 @@ function extractStoryContent(transcript: string): string {
   return transcript.substring(startIndex).trim()
 }
 
-async function cleanTranscript(openai: OpenAI, transcript: string): Promise<{ title: string, cleanedTranscript: string }> {
-  const response = await createJsonChat(openai, {
-    messages: [
-      {
-        role: 'system',
-        content: `You clean up bedtime story transcripts while PRESERVING THE PARENT'S EXACT WORDS.
-
-This is critical: A parent told this story to their child. Their words are precious and must be kept exactly as spoken. Their children will read this years from now.
-
-DO:
-- Remove filler words: "um", "uh", "like", "you know", "so", "well" (when used as filler)
-- Remove repeated/stuttered words: "the the" → "the"
-- Remove child interruptions: "Daddy I need water", "What's that?"
-- Remove parent asides: "Hold on sweetie", "One second", "Where was I"
-- Fix obvious transcription errors ONLY if the intended word is 100% clear
-- Add paragraph breaks at natural story beats
-- Generate a short catchy title (3-6 words)
-
-DO NOT:
-- Rewrite sentences
-- Add words that weren't spoken
-- Change the storyteller's vocabulary or style
-- "Improve" the prose
-- Make it sound more "book-like"
-
-The output should be the parent's authentic voice, just cleaned up.
-
-Return JSON:
-{
-  "title": "Short Catchy Title",
-  "cleanedTranscript": "The cleaned story text with their exact words..."
-}`
-      },
-      {
-        role: 'user',
-        content: transcript
-      }
-    ],
-    temperature: 0.2
-  })
-
-  const content = response.choices[0].message.content
-  if (!content) throw new Error('Failed to clean transcript')
-
-  return JSON.parse(content)
-}
-
-async function extractMoments(openai: OpenAI, transcript: string): Promise<StoryMoment[]> {
-  const response = await createJsonChat(openai, {
-    messages: [
-      {
-        role: 'system',
-        content: `You extract EXACTLY 3 key visual moments from bedtime stories for illustration.
-
-For each moment, provide:
-1. A brief description of what's happening
-2. Characters present with DETAILED appearance descriptions (be specific: colors, clothing, features)
-3. The setting/background
-4. The mood (silly, adventurous, peaceful, exciting, etc.)
-
-CRITICAL RULES:
-- You MUST return EXACTLY 3 moments, no more, no less
-- Character descriptions must be CONSISTENT across all 3 moments
-- If the bear is "a large brown bear with a red scarf" in moment 1, use that EXACT description in moments 2 and 3
-
-Return a JSON object with a "moments" array containing exactly 3 objects:
-{
-  "moments": [
-    {
-      "index": 1,
-      "description": "Scene 1 description",
-      "characters": [{"name": "Bobby", "appearance": "detailed appearance", "position": "position in scene"}],
-      "setting": "Setting description",
-      "mood": "mood"
-    },
-    {
-      "index": 2,
-      "description": "Scene 2 description",
-      "characters": [{"name": "Bobby", "appearance": "SAME detailed appearance", "position": "position"}],
-      "setting": "Setting description",
-      "mood": "mood"
-    },
-    {
-      "index": 3,
-      "description": "Scene 3 description",
-      "characters": [{"name": "Bobby", "appearance": "SAME detailed appearance", "position": "position"}],
-      "setting": "Setting description",
-      "mood": "mood"
-    }
-  ]
-}`
-      },
-      {
-        role: 'user',
-        content: transcript
-      }
-    ],
-    temperature: 0.5
-  })
-
-  const content = response.choices[0].message.content
-  if (!content) throw new Error('Failed to extract story moments')
-
-  const parsed = JSON.parse(content)
+async function extractMoments(transcript: string): Promise<StoryMoment[]> {
+  const parsed = await requestMoments(transcript)
 
   let moments: StoryMoment[] | undefined
 

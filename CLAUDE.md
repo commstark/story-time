@@ -22,6 +22,7 @@ A web app for parents to record bedtime stories told to their children, with aut
 ### Server-Side (`api/`)
 Vercel serverless functions (Node.js):
 
+- **`/api/story-ai`** - All OpenAI calls for new stories (transcribe, clean, moments). GET it to check the OpenAI account works
 - **`/api/generate-image`** - Calls fal.ai to generate images (keeps API key secret)
 - **`/api/upload-image`** - Downloads from fal.ai, uploads to Vercel Blob for permanence
 - **`/api/test-upload`** - Debug endpoint to verify env var configuration
@@ -40,13 +41,9 @@ Vercel serverless functions (Node.js):
 
 ### Production (Vercel Dashboard → Settings → Environment Variables)
 
-**Client-side (VITE_ prefix - exposed to browser):**
-```
-VITE_OPENAI_API_KEY=sk-proj-...
-```
-
 **Server-side (no VITE_ prefix - kept secret):**
 ```
+OPENAI_API_KEY=sk-proj-...   # VITE_OPENAI_API_KEY is still read as a fallback
 FAL_AI_API_KEY=<your-fal-api-key>
 BLOB_READ_WRITE_TOKEN=vercel_blob_rw_...
 ELEVENLABS_API_KEY=<your-elevenlabs-api-key>
@@ -62,10 +59,8 @@ ELEVENLABS_API_KEY=<your-elevenlabs-api-key>
 ### Local Development (`.env`)
 
 ```bash
-# Client-side
-VITE_OPENAI_API_KEY=sk-proj-...
-
 # Server-side
+OPENAI_API_KEY=sk-proj-...
 FAL_AI_API_KEY=<your-fal-api-key>
 BLOB_READ_WRITE_TOKEN=vercel_blob_rw_...
 ```
@@ -79,7 +74,7 @@ BLOB_READ_WRITE_TOKEN=vercel_blob_rw_...
 ### OpenAI (Whisper transcription + GPT-4 cleanup)
 1. Go to https://platform.openai.com/api-keys
 2. Create a new API key
-3. Add as `VITE_OPENAI_API_KEY`
+3. Add as `OPENAI_API_KEY` (no VITE_ prefix!)
 
 ### fal.ai (FLUX image generation)
 1. Go to https://fal.ai/dashboard
@@ -276,7 +271,7 @@ Should show `BLOB_READ_WRITE_TOKEN: SET ✓`
 
 - ✅ FAL API key kept server-side only (no VITE_ prefix)
 - ✅ Image generation goes through `/api/generate-image` proxy
-- ⚠️ OpenAI API key is client-side (VITE_ prefix) - acceptable for Whisper, but monitor usage
+- ✅ OpenAI goes through `/api/story-ai`; never call it from the browser (failures only show as "Connection error" and the key leaks)
 - ✅ Vercel Blob token server-side only
 - ✅ Audio files never leave user's device unencrypted (sent directly to OpenAI Whisper)
 - ✅ Original audio deleted after transcription (privacy)

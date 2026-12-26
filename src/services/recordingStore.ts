@@ -6,6 +6,13 @@ import type { Story } from '../types'
  */
 const STORE = 'recordings'
 
+// Audio is stored as raw bytes: iPhones can fail to read a Blob back out of IndexedDB
+type SavedRecording = Story & { audioBytes?: ArrayBuffer; audioType?: string }
+
+function toStory({ audioBytes, audioType, ...story }: SavedRecording): Story {
+  return audioBytes ? { ...story, audioBlob: new Blob([audioBytes], { type: audioType }) } : story
+}
+
 function run<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     const open = indexedDB.open('storyTime', 1)
@@ -23,12 +30,16 @@ function run<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => IDB
 }
 
 export async function saveRecording(story: Story): Promise<void> {
-  await run('readwrite', store => store.put(story))
+  const { audioBlob, ...rest } = story
+  if (!audioBlob) return
+  const saved: SavedRecording = { ...rest, audioBytes: await audioBlob.arrayBuffer(), audioType: audioBlob.type }
+  await run('readwrite', store => store.put(saved))
 }
 
 export async function getRecording(storyId: string): Promise<Story | null> {
   try {
-    return (await run<Story | undefined>('readonly', store => store.get(storyId))) ?? null
+    const saved = await run<SavedRecording | undefined>('readonly', store => store.get(storyId))
+    return saved ? toStory(saved) : null
   } catch (err) {
     console.error('Could not read saved recording:', err)
     return null
@@ -37,8 +48,8 @@ export async function getRecording(storyId: string): Promise<Story | null> {
 
 export async function getFirstRecording(): Promise<Story | null> {
   try {
-    const all = await run<Story[]>('readonly', store => store.getAll())
-    return all[0] ?? null
+    const all = await run<SavedRecording[]>('readonly', store => store.getAll())
+    return all[0] ? toStory(all[0]) : null
   } catch (err) {
     console.error('Could not read saved recordings:', err)
     return null

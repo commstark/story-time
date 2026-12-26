@@ -78,7 +78,7 @@ export function RecordingScreen({ onComplete, onCancel }: RecordingScreenProps) 
       })
 
       const mimeType = ['audio/webm;codecs=opus', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t))
-      const mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+      const mediaRecorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 64_000 })
 
       mediaRecorderRef.current = mediaRecorder
 
