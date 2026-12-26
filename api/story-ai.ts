@@ -1,9 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { del } from '@vercel/blob'
 import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client'
+import { chatJson, httpError, speechToText } from './_ai.js'
 
 /**
- * All OpenAI work for new stories. It runs here so phones never talk to OpenAI directly
+ * Transcription and writing for new stories. It runs here so phones never talk to OpenAI directly
  * (failures there surfaced only as "Connection error"), and to keep the key private.
  *
  * POST /api/story-ai?action=transcribe  body: raw audio, or JSON { audioUrl } → { text }
@@ -11,10 +12,9 @@ import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client'
  * POST /api/story-ai?action=clean   { transcript } → { title, cleanedTranscript }
  * POST /api/story-ai?action=moments { transcript } → { moments }
  *   All need `Authorization: Bearer <supabase access token>`.
- * GET /api/story-ai → health check: is the OpenAI account usable right now?
+ * GET /api/story-ai → health check: transcribes a sample clip and runs a tiny prompt for real
  */
 
-const OPENAI = 'https://api.openai.com/v1'
 const MAX_AUDIO_BYTES = 25_000_000
 const MAX_TRANSCRIPT_CHARS = 30_000
 
@@ -86,18 +86,11 @@ Return a JSON object with a "moments" array containing exactly 3 objects:
   ]
 }`
 
-const openaiKey = () => (process.env.OPENAI_API_KEY || process.env.VITE_OPENAI_API_KEY || '').trim()
 const blobToken = () => process.env.BLOB_READ_WRITE_TOKEN || process.env.VITE_BLOB_READ_WRITE_TOKEN
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
-    if (!openaiKey()) throw httpError(503, 'The OpenAI key is not set in Vercel')
-
-    if (req.method === 'GET') {
-      res.setHeader('Cache-Control', 'public, s-maxage=60')
-      await chat('Reply with JSON.', 'Return {"ok":true}', 0)
-      return res.status(200).json({ status: 'OK' })
-    }
+    if (req.method === 'GET') return res.status(200).json(await healthCheck(req))
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' })
 
     await requireUser(req)
@@ -117,9 +110,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(200).json({ token })
       }
       case 'clean':
-        return res.status(200).json(await chat(CLEAN_PROMPT, transcriptOf(req), 0.2))
+        return res.status(200).json(await chatJson(CLEAN_PROMPT, transcriptOf(req), 0.2))
       case 'moments':
-        return res.status(200).json(await chat(MOMENTS_PROMPT, transcriptOf(req), 0.5))
+        return res.status(200).json(await chatJson(MOMENTS_PROMPT, transcriptOf(req), 0.5))
       default:
         return res.status(400).json({ error: 'Unknown action' })
     }
@@ -147,7 +140,7 @@ function transcriptOf(req: VercelRequest): string {
 
 async function transcribe(req: VercelRequest): Promise<string> {
   if (Buffer.isBuffer(req.body)) {
-    return whisper(req.body, String(req.query.ext) === 'mp4' ? 'mp4' : 'webm')
+    return speechToText(req.body, String(req.query.ext) === 'mp4' ? 'mp4' : 'webm')
   }
 
   // Large recordings arrive through Blob storage and are deleted once transcribed
@@ -159,70 +152,23 @@ async function transcribe(req: VercelRequest): Promise<string> {
   const response = await fetch(url)
   if (!response.ok) throw httpError(502, `Could not read the uploaded recording (${response.status})`)
   try {
-    return await whisper(Buffer.from(await response.arrayBuffer()), url.pathname.endsWith('.mp4') ? 'mp4' : 'webm')
+    return await speechToText(Buffer.from(await response.arrayBuffer()), url.pathname.endsWith('.mp4') ? 'mp4' : 'webm')
   } finally {
     await del(url.href, { token: blobToken() }).catch(err => console.error('Could not delete recording:', err.message))
   }
 }
 
-function whisper(audio: Buffer, ext: 'mp4' | 'webm'): Promise<string> {
-  if (!audio.length) throw httpError(400, 'The recording is empty')
-  const send = (fields: Record<string, string>) => {
-    const form = new FormData()
-    form.append('file', new Blob([new Uint8Array(audio)], { type: `audio/${ext}` }), `story.${ext}`)
-    for (const [name, value] of Object.entries(fields)) form.append(name, value)
-    return fetch(`${OPENAI}/audio/transcriptions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${openaiKey()}` },
-      body: form,
-    })
-  }
-  return withFallback(
-    () => send({ model: 'whisper-1', language: 'en' }),
-    () => send({ model: 'gpt-transcribe' })
-  ).then(data => String(data.text || ''))
-}
+// Remembered per instance so repeated visits don't cost anything
+let lastHealth: { at: number, result: unknown } | null = null
 
-async function chat(system: string, user: string, temperature: number): Promise<any> {
-  const send = (model: Record<string, string>) => fetch(`${OPENAI}/chat/completions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${openaiKey()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      ...model,
-      temperature,
-      response_format: { type: 'json_object' },
-      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-    }),
-  })
-  const data = await withFallback(
-    () => send({ model: 'gpt-4o' }),
-    // gpt-6-luna only accepts a custom temperature with reasoning off
-    () => send({ model: 'gpt-6-luna', reasoning_effort: 'none' })
-  )
-  return JSON.parse(data.choices?.[0]?.message?.content || '{}')
-}
-
-// OpenAI retires gpt-4o on 2027-01-14 and whisper-1 on 2027-02-26. When a model is
-// rejected, use its replacement so the app keeps working through the switch.
-async function withFallback(current: () => Promise<Response>, replacement: () => Promise<Response>): Promise<any> {
-  let response = await current()
-  if ([400, 403, 404, 410].includes(response.status)) {
-    console.warn('Trying the replacement model:', (await response.text()).slice(0, 300))
-    response = await replacement()
-  }
-  if (response.ok) return response.json()
-
-  const detail: any = await response.json().catch(() => ({}))
-  const code = detail.error?.code || detail.error?.type || response.status
-  console.error('OpenAI error', response.status, code)
-  if (response.status === 401) throw httpError(502, 'OpenAI rejected the API key. It needs replacing in Vercel')
-  if (response.status === 429 && /quota|billing/.test(String(code))) {
-    throw httpError(502, 'The OpenAI account is out of credit. Add credit at platform.openai.com, then try again')
-  }
-  if (response.status === 429) throw httpError(502, 'OpenAI is busy. Please try again in a minute')
-  throw httpError(502, `OpenAI returned an error (${response.status}, ${code})`)
-}
-
-function httpError(status: number, message: string) {
-  return Object.assign(new Error(message), { status })
+async function healthCheck(req: VercelRequest) {
+  if (lastHealth && Date.now() - lastHealth.at < 5 * 60_000) return lastHealth.result
+  const sample = await fetch(`https://${req.headers.host}/health-check.mp4`)
+  if (!sample.ok) throw httpError(500, 'Health check sample is missing')
+  const providers: string[] = []
+  const heard = await speechToText(Buffer.from(await sample.arrayBuffer()), 'mp4', p => providers.push(`transcription: ${p}`))
+  const reply = await chatJson('Reply with JSON only.', 'Return {"ok":true}', 0, p => providers.push(`writing: ${p}`))
+  const result = { status: heard && reply.ok ? 'OK' : 'ERROR', heard, providers }
+  lastHealth = { at: Date.now(), result }
+  return result
 }

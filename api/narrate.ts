@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { list, put } from '@vercel/blob'
 import { randomUUID } from 'node:crypto'
+import { chatJson } from './_ai.js'
 
 /**
  * Story audio and translations, generated once and cached in Vercel Blob.
@@ -42,7 +43,6 @@ type Env = {
   supabaseKey: string
   elevenKey: string
   blobToken: string
-  openaiKey?: string
   token: string
 }
 
@@ -55,7 +55,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const supabaseKey = process.env.VITE_SUPABASE_ANON_KEY
   const elevenKey = process.env.ELEVENLABS_API_KEY
   const blobToken = process.env.BLOB_READ_WRITE_TOKEN || process.env.VITE_BLOB_READ_WRITE_TOKEN
-  const openaiKey = process.env.OPENAI_API_KEY || process.env.VITE_OPENAI_API_KEY
 
   if (!supabaseUrl || !supabaseKey || !elevenKey || !blobToken) {
     return res.status(503).json({
@@ -71,7 +70,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   })
   if (!userResponse.ok) return res.status(401).json({ error: 'Invalid or expired session' })
 
-  const env: Env = { supabaseUrl, supabaseKey, elevenKey, blobToken, openaiKey, token }
+  const env: Env = { supabaseUrl, supabaseKey, elevenKey, blobToken, token }
   const body = req.body || {}
 
   try {
@@ -116,7 +115,7 @@ async function narrate(env: Env, body: any) {
   }
 
   if (style === 'expressive') {
-    script = await addAudioTags(env, script)
+    script = await addAudioTags(script)
   }
 
   const languageParam = language ? { language_code: language } : {}
@@ -160,7 +159,7 @@ async function translate(env: Env, rawStoryId: string, language: string) {
   }
 
   const story = await loadStory(env, storyId)
-  const result = await openai(env, [
+  const result = await writeJson([
     {
       role: 'system',
       content: `Translate this bedtime story, which a parent told their child, into ${languageName}.
@@ -206,8 +205,8 @@ async function loadStory(env: Env, storyId: string) {
   return { title: String(rows[0].title || 'A bedtime story'), text: String(rows[0].cleaned_transcript) }
 }
 
-async function addAudioTags(env: Env, script: string): Promise<string> {
-  const result = await openai(env, [
+async function addAudioTags(script: string): Promise<string> {
+  const result = await writeJson([
     {
       role: 'system',
       content: `You prepare bedtime stories for an expressive text-to-speech voice.
@@ -221,21 +220,8 @@ Do NOT change, add or remove any of the story's words. Return JSON: { "text": ".
   return String(result.text || script)
 }
 
-async function openai(env: Env, messages: { role: string, content: string }[]) {
-  if (!env.openaiKey) throw httpError(503, 'OPENAI_API_KEY not set in Vercel')
-  const send = (model: Record<string, string>) => fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${env.openaiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...model, messages, temperature: 0.3, response_format: { type: 'json_object' } }),
-  })
-  let response = await send({ model: 'gpt-4o' })
-  // gpt-4o is retired on 2027-01-14; use its replacement once it is rejected
-  if ([400, 403, 404, 410].includes(response.status)) {
-    response = await send({ model: 'gpt-6-luna', reasoning_effort: 'none' })
-  }
-  if (!response.ok) throw httpError(502, `OpenAI returned ${response.status}`)
-  const data = await response.json()
-  return JSON.parse(data.choices?.[0]?.message?.content || '{}')
+function writeJson(messages: { role: string, content: string }[]) {
+  return chatJson(messages[0].content, messages[1].content, 0.3)
 }
 
 async function elevenLabsAudio(env: Env, path: string, body: unknown): Promise<Buffer> {

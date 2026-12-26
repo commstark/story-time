@@ -22,7 +22,7 @@ A web app for parents to record bedtime stories told to their children, with aut
 ### Server-Side (`api/`)
 Vercel serverless functions (Node.js):
 
-- **`/api/story-ai`** - All OpenAI calls for new stories (transcribe, clean, moments). GET it to check the OpenAI account works
+- **`/api/story-ai`** - Transcription, cleanup and moments for new stories, via `api/_ai.ts`: OpenAI first, fal.ai automatically if OpenAI fails. GET it for a real health check
 - **`/api/generate-image`** - Calls fal.ai to generate images (keeps API key secret)
 - **`/api/upload-image`** - Downloads from fal.ai, uploads to Vercel Blob for permanence
 - **`/api/test-upload`** - Debug endpoint to verify env var configuration
