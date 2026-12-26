@@ -12,6 +12,7 @@ import { AuthProvider, useAuthContext } from './contexts/AuthContext'
 import { supabase } from './lib/supabase'
 import * as storage from './services/storyStorage'
 import { deleteRecording, getFirstRecording, getRecording, saveRecording } from './services/recordingStore'
+import { reloadIfOutdated } from './services/appUpdate'
 import type { Author, Story } from './types'
 import './App.css'
 
@@ -95,6 +96,16 @@ function AppContent() {
       loadData()
     }
   }, [authLoading, userId, loadData])
+
+  // Pick up new versions when returning to the home screen, where nothing is in progress
+  useEffect(() => {
+    if (screen !== 'home') return
+    const check = () => {
+      if (document.visibilityState === 'visible') reloadIfOutdated()
+    }
+    document.addEventListener('visibilitychange', check)
+    return () => document.removeEventListener('visibilitychange', check)
+  }, [screen])
 
   // Auto-migration: detect localStorage stories after first cloud login
   useEffect(() => {
