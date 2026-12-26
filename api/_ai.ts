@@ -76,6 +76,7 @@ export function chatJson(system: string, user: string, temperature: number, onPr
     async () => {
       const data = await runFal('openrouter/router', {
         model: FAL_CHAT_MODEL,
+        reasoning: true, // this model refuses requests without it
         system_prompt: `${system}\n\nRespond with the JSON object only, no other text.`,
         prompt: user,
       })
