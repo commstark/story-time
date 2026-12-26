@@ -36,8 +36,13 @@ export function speechToText(audio: Buffer, ext: 'mp4' | 'webm', onProvider?: On
       return String(data.text || '')
     },
     async () => {
+      configureFal()
+      const audioUrl = await fal.storage.upload(
+        new File([new Uint8Array(audio)], `story.${ext}`, { type: `audio/${ext}` }),
+        { lifecycle: { expiresIn: '1h' } }
+      )
       const data = await runFal('fal-ai/whisper', {
-        audio_url: `data:audio/${ext};base64,${audio.toString('base64')}`,
+        audio_url: audioUrl,
         task: 'transcribe',
         language: 'en',
       })
@@ -96,8 +101,10 @@ async function firstWorking<T>(viaOpenai: () => Promise<T>, viaFal: () => Promis
     onProvider?.('fal')
     return result
   } catch (error: any) {
+    const detail = error.body?.detail
+    const reason = String(Array.isArray(detail) ? detail[0]?.msg : detail || error.message).slice(0, 200)
     console.error('fal.ai failed too:', error.message, JSON.stringify(error.body || '').slice(0, 500))
-    throw httpError(502, `Both OpenAI and fal.ai failed (${error.message}). Check the credit and keys on both accounts`)
+    throw httpError(502, `Both OpenAI and fal.ai failed (${reason}). Check the credit and keys on both accounts`)
   }
 }
 
@@ -111,9 +118,13 @@ async function openai(current: () => Promise<Response>, replacement: () => Promi
   throw new Error(`${response.status} ${detail.error?.code || detail.error?.type || ''}`)
 }
 
-async function runFal(endpoint: string, input: Record<string, unknown>): Promise<any> {
+function configureFal() {
   if (!process.env.FAL_AI_API_KEY) throw new Error('FAL_AI_API_KEY is not set')
   fal.config({ credentials: process.env.FAL_AI_API_KEY })
+}
+
+async function runFal(endpoint: string, input: Record<string, unknown>): Promise<any> {
+  configureFal()
   const result: any = await fal.subscribe(endpoint, { input })
   return result.data ?? result
 }
